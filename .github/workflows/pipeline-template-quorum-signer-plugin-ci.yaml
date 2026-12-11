@@ -293,9 +293,9 @@ jobs:
           debug: true
 
   ci-build:
-    name: Build on ${{ matrix.os }}
+    name: Build ${{ matrix.goos }}-${{ matrix.goarch }}
     concurrency:
-      group: ${{ github.workflow }}-${{ needs.read-repo.outputs.BRANCH-NAME }}
+      group: ${{ github.workflow }}-${{ needs.read-repo.outputs.BRANCH-NAME }}-${{ matrix.goos }}-${{ matrix.goarch }}
     needs: [ pre-build, read-repo, read-config ] 
     env:
       BRANCH_NAME: ${{ needs.read-repo.outputs.BRANCH-NAME }}
@@ -309,13 +309,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ["ubuntu-latest"]
-    runs-on: ${{ matrix.os }}
+        include:
+          - goos: linux
+            goarch: amd64
+          - goos: linux
+            goarch: arm64
+            cc: aarch64-linux-gnu-gcc
+            cc_package: gcc-aarch64-linux-gnu
+    runs-on: ubuntu-latest
     steps:
-      - name: Setup Go 1.22
+      - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: 1.22
+          go-version: '1.27.5'
 
       - name: Check out project files
         uses: actions/checkout@v4
@@ -334,24 +340,41 @@ jobs:
       - name: Extract version metadata
         id: meta
         run: |
-          echo "os_arch=$(go env GOOS)-$(go env GOARCH)" >> $GITHUB_OUTPUT
+          echo "os_arch=${{ matrix.goos }}-${{ matrix.goarch }}" >> $GITHUB_OUTPUT
           echo "version=v${{env.ARTIFACT_VERSION}}" >> $GITHUB_OUTPUT
           echo "version_short=${{env.ARTIFACT_VERSION}}" >> $GITHUB_OUTPUT
 
       - name: Enable Go modules
         run: echo "GO111MODULE=on" >> $GITHUB_ENV
         
-      - name: Create macos dist
-        if: ${{ matrix.os == 'macos-latest' }}
+      - name: Install cross C toolchain
+        if: ${{ matrix.cc_package != '' }}
         run: |
-          export PATH=$PATH:$(go env GOPATH)/bin
-          make default package VERSION=${{ steps.meta.outputs.version_short }}
+          sudo apt-get update
+          sudo apt-get install -y ${{ matrix.cc_package }}
 
       - name: Create portable linux dist
-        if: ${{ matrix.os == 'ubuntu-latest' }}
+        if: ${{ matrix.goos == 'linux' && matrix.goarch == 'amd64' }}
         run: |
           export PATH=$PATH:$(go env GOPATH)/bin
           make default package VERSION=${{ steps.meta.outputs.version_short }} extraldflags='-linkmode external -extldflags "-static"'
+
+      - name: Create cross-compiled dist
+        if: ${{ !(matrix.goos == 'linux' && matrix.goarch == 'amd64') }}
+        run: |
+          set -euo pipefail
+          export PATH=$PATH:$(go env GOPATH)/bin
+
+          # goimports and the unit tests run on the host, so keep them native.
+          # This is the 'default' target minus its build step.
+          make clean tools checkfmt test VERSION=${{ steps.meta.outputs.version_short }}
+
+          # quorum-go-utils pulls in quorum/crypto/secp256k1, which has cgo-only
+          # sources, so cgo must stay on and the target needs its own C
+          # compiler. Link flags match the amd64 build.
+          CGO_ENABLED=1 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} CC=${{ matrix.cc }} \
+            make build package VERSION=${{ steps.meta.outputs.version_short }} \
+            extraldflags='-linkmode external -extldflags "-static"'
 
 
       - name: Setup jfrog
@@ -370,11 +393,11 @@ jobs:
           echo "[DEBUG] targetArtifactFile=[$targetArtifactFile]"
           echo "[DEBUG] targetArtifactChksumFile=[$targetArtifactChksumFile]"
           if [[ ! -f "$targetArtifactFile" ]]; then
-            echo "[ERROR] Zip artifact not found: $targetArtifactFile"
+            echo "::error::Zip artifact not found: $targetArtifactFile"
             exit 1
           fi
           if [[ ! -f "$targetArtifactChksumFile" ]]; then
-            echo "[ERROR] Checksum artifact not found: $targetArtifactChksumFile"
+            echo "::error::Checksum artifact not found: $targetArtifactChksumFile"
             exit 1
           fi
           zipFilename=$(basename "$targetArtifactFile")
@@ -383,16 +406,26 @@ jobs:
           groupID=${{ steps.pipeline-branch-config.outputs.artifact_packager_group }}
           groupID=$(echo $groupID | sed "s/\./\//g" | xargs)
 
+          # The CI token has no overwrite permission, so never upload over an
+          # existing file. Check the exact zip rather than the version folder:
+          # each architecture in the build matrix publishes its own zip into
+          # that same folder.
+          targetPath=${{ steps.pipeline-branch-config.outputs.artifact_packager_artifactory-repo }}/${groupID}/${{ env.ARTIFACT_BASE_NAME }}/${ARTIFACT_VERSION}/${zipFilename}
+          if [[ "$(jfrog rt s "${targetPath}" --count)" -gt 0 ]]; then
+            echo "::warning::Already published, skipping upload: ${targetPath}"
+            exit 0
+          fi
+
           cd $baseDir
           jfrog rt u $zipFilename ${{ steps.pipeline-branch-config.outputs.artifact_packager_artifactory-repo }}/${groupID}/${{ env.ARTIFACT_BASE_NAME }}/${ARTIFACT_VERSION}/ --build-name "${GITHUB_WORKFLOW} - ${{ env.ARTIFACT_BASE_NAME }}" --build-number ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT} --module $zipFilename --fail-no-op
           if [[ $? -gt 0 ]]; then
-            echo "[ERROR] Failed jfrog upload [$zipFilename]"
+            echo "::error::Failed jfrog upload [$zipFilename]"
             exit 1
           fi
 
           jfrog rt u $checksumFilename ${{ steps.pipeline-branch-config.outputs.artifact_packager_artifactory-repo }}/${groupID}/${{ env.ARTIFACT_BASE_NAME }}/${ARTIFACT_VERSION}/ --build-name "${GITHUB_WORKFLOW} - ${{ env.ARTIFACT_BASE_NAME }}" --build-number ${GITHUB_RUN_NUMBER}.${GITHUB_RUN_ATTEMPT} --module $checksumFilename --fail-no-op
           if [[ $? -gt 0 ]]; then
-            echo "[ERROR] Failed jfrog upload [$checksumFilename]"
+            echo "::error::Failed jfrog upload [$checksumFilename]"
             exit 1
           fi
           jfrog rt bp "${GITHUB_WORKFLOW} - ${{ env.ARTIFACT_BASE_NAME }}"
