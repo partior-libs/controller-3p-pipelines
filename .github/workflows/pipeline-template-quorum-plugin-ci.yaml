@@ -499,13 +499,13 @@ jobs:
       - name: Checkout quorum-signer Vault plugin
         uses: actions/checkout@v4
         with:
-          repository: ConsenSys/quorum-signer-plugin-for-hashicorp-vault
+          # repository: partior-3p/quorum-signer-plugin-for-hashicorp-vault
           path: quorum-signer
-          ref: v0.2.0
       - name: Checkout quorum
         uses: actions/checkout@v4
         with:
-          repository: ConsenSys/quorum
+          repository: partior-quorum/quorum
+          ref: hotfix-base/v24.4.1_patch-25.1.11
           path: quorum
       - name: Build quorum-signer Vault plugin
         run: |
